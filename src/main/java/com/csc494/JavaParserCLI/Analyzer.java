@@ -391,9 +391,12 @@ public class Analyzer {
       }
     });
 
-    nodes.add(new MethodNode(methodFqn, method.getName(),
-                             method.getReturnType().describe(), params,
-                             methodModifiers));
+    nodes.add(new MethodNode(
+        methodFqn, method.getName(), method.getReturnType().describe(), params,
+        methodModifiers,
+        method.toAst(MethodDeclaration.class)
+            .map(Analyzer::cyclomaticComplexity)
+            .orElse(null)));
   }
 
   private void ensureHasMethodEdge(String ownerFqn, String methodFqn,
@@ -505,16 +508,33 @@ public class Analyzer {
 
       nodes.add(new MethodNode(methodFqn, method.getNameAsString(),
                                resolveTypeName(method.getType()), params,
-                               modifiers(method, MethodModifier::valueOf)));
+                               modifiers(method, MethodModifier::valueOf),
+                               cyclomaticComplexity(method)));
       edges.add(new HasMethodEdge(ownerFqn, methodFqn, false));
 
       processMethodBody(method, methodFqn);
     }
   }
 
-  /** Emits CALLS and MUTATES_FIELD edges for everything inside one method. */
+  /**
+   * Emits CALLS, MUTATES_FIELD, and IF_STATEMENT (+ HAS_IF_STATEMENT) for
+   * everything inside one method.
+   */
   private void processMethodBody(MethodDeclaration method, String methodFqn) {
     method.accept(new VoidVisitorAdapter<Void>() {
+      // IF_STATEMENT node once per if/else-if chain, at its first `if`
+      @Override
+      public void visit(IfStmt ifStmt, Void arg) {
+        super.visit(ifStmt, arg);
+
+        if (!isElseIf(ifStmt)) {
+          String ifFqn = ifStatementFqn(ifStmt, methodFqn);
+          nodes.add(new IfStatementNode(ifFqn, branchCount(ifStmt),
+                                        decisionPoints(ifStmt)));
+          edges.add(new HasIfStatementEdge(methodFqn, ifFqn));
+        }
+      }
+
       // CALLS edge for a regular method call
       @Override
       public void visit(MethodCallExpr call, Void arg) {
@@ -533,9 +553,11 @@ public class Analyzer {
             return;
           }
 
+          IfBranch branch = enclosingIfBranch(call, methodFqn);
           edges.add(new CallsEdge(methodFqn, called, target, insideLoop(call),
                                   insideConditional(call), false,
-                                  resolved.isStatic()));
+                                  resolved.isStatic(), branch.ifStatementFqn(),
+                                  branch.branchIndex()));
         } catch (Exception | StackOverflowError e) {
           System.err.printf(
               "Warning: Unable to resolve method call '%s' in '%s'; skipping CALLS relationship: %s%n",
@@ -557,8 +579,11 @@ public class Analyzer {
             return;
           }
 
+          IfBranch branch = enclosingIfBranch(call, methodFqn);
           edges.add(new CallsEdge(methodFqn, called, null, insideLoop(call),
-                                  insideConditional(call), true, false));
+                                  insideConditional(call), true, false,
+                                  branch.ifStatementFqn(),
+                                  branch.branchIndex()));
         } catch (Exception | StackOverflowError e) {
           System.err.printf(
               "Warning: Unable to resolve constructor call '%s' in '%s'; skipping CALLS relationship: %s%n",
@@ -653,6 +678,114 @@ public class Analyzer {
                                    -> p instanceof IfStmt ||
                                           p instanceof SwitchStmt ||
                                           p instanceof ConditionalExpr);
+  }
+
+  /** Where a call sits in an if/else-if chain; both fields null if outside. */
+  private record IfBranch(String ifStatementFqn, Integer branchIndex) {}
+
+  /**
+   * Finds the outermost if/else-if chain around `n` in its method, and which
+   * branch body of that chain holds `n` (null index when `n` is in one of the
+   * chain's own conditions). Using the outermost chain means a branch's
+   * nested logic (inner ifs, loops) counts as part of that branch.
+   */
+  private static IfBranch enclosingIfBranch(Node n, String methodFqn) {
+    IfBranch outermost = new IfBranch(null, null);
+    Node child = n;
+    Node p = n.getParentNode().orElse(null);
+
+    while (p != null && !(p instanceof MethodDeclaration)) {
+      // Coming up from an `else if` means we're still in the same chain,
+      // which was already handled at that `else if`.
+      boolean viaElseIf = child instanceof IfStmt childIf && isElseIf(childIf);
+
+      if (p instanceof IfStmt ifStmt && !viaElseIf) {
+        // Walk up the `else if` links to the chain's first `if`, counting
+        // how far down the chain this `if` is.
+        IfStmt head = ifStmt;
+        int position = 0;
+        while (isElseIf(head)) {
+          head = (IfStmt)head.getParentNode().get();
+          position++;
+        }
+
+        Integer branchIndex = null;
+        if (child == ifStmt.getThenStmt()) {
+          branchIndex = position;
+        } else if (child != ifStmt.getCondition()) {
+          branchIndex = position + 1; // the chain's final `else`
+        }
+        // Keep walking: an enclosing chain further up replaces this one.
+        outermost = new IfBranch(ifStatementFqn(head, methodFqn), branchIndex);
+      }
+
+      child = p;
+      p = p.getParentNode().orElse(null);
+    }
+
+    return outermost;
+  }
+
+  /** True when this `if` is the `else if` of another `if`. */
+  private static boolean isElseIf(IfStmt ifStmt) {
+    return ifStmt.getParentNode()
+        .filter(IfStmt.class ::isInstance)
+        .map(IfStmt.class ::cast)
+        .flatMap(IfStmt::getElseStmt)
+        .filter(elseStmt -> elseStmt == ifStmt)
+        .isPresent();
+  }
+
+  /** Identifies a chain by its method and the position of its first `if`. */
+  private static String ifStatementFqn(IfStmt head, String methodFqn) {
+    return methodFqn + "#if@" +
+        head.getBegin().map(pos -> pos.line + ":" + pos.column).orElse("?");
+  }
+
+  /** Branches in the chain starting at `head`, counting a final `else`. */
+  private static int branchCount(IfStmt head) {
+    int count = 1;
+    Statement next = head.getElseStmt().orElse(null);
+    while (next != null) {
+      count++;
+      next = next instanceof IfStmt elseIf ? elseIf.getElseStmt().orElse(null)
+                                           : null;
+    }
+    return count;
+  }
+
+  /**
+   * Decision points in a subtree: one per branching construct (if, loop, case
+   * label, catch, ternary) plus one per `&&`/`||`. For a chain this includes
+   * everything nested in its branches, matching how calls are attributed.
+   */
+  private static int decisionPoints(Node root) {
+    int branches =
+        root.findAll(Node.class,
+                     n
+                     -> n instanceof IfStmt || n instanceof ForStmt ||
+                            n instanceof ForEachStmt || n instanceof WhileStmt ||
+                            n instanceof DoStmt || n instanceof CatchClause ||
+                            n instanceof ConditionalExpr ||
+                            (n instanceof SwitchEntry entry &&
+                             !entry.getLabels().isEmpty()))
+            .size();
+    return branches + countBooleanOperators(root);
+  }
+
+  /** McCabe cyclomatic complexity: 1 + the method's decision points. */
+  private static int cyclomaticComplexity(MethodDeclaration method) {
+    return 1 + decisionPoints(method);
+  }
+
+  /** Counts `&&` and `||` operators in a subtree. */
+  private static int countBooleanOperators(Node root) {
+    return root
+        .findAll(BinaryExpr.class,
+                 b
+                 -> b.getOperator() == BinaryExpr.Operator.AND ||
+                        b.getOperator() == BinaryExpr.Operator.OR)
+        .size();
   }
 
   private static boolean hasAncestorBeforeMethod(Node n, Predicate<Node> test) {
