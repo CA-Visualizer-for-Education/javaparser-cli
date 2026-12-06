@@ -10,7 +10,8 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
   @JsonSubTypes.Type(value = InterfaceNode.class, name = "INTERFACE"),
   @JsonSubTypes.Type(value = EnumNode.class, name = "ENUM"),
   @JsonSubTypes.Type(value = MethodNode.class, name = "METHOD"),
-  @JsonSubTypes.Type(value = FieldNode.class, name = "FIELD")
+  @JsonSubTypes.Type(value = FieldNode.class, name = "FIELD"),
+  @JsonSubTypes.Type(value = IfStatementNode.class, name = "IF_STATEMENT")
 })
 public sealed interface ASGNode permits ClassNode, InterfaceNode, EnumNode,
-    MethodNode, FieldNode {}
+    MethodNode, FieldNode, IfStatementNode {}

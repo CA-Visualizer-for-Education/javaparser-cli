@@ -11,7 +11,10 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
       @JsonSubTypes.Type(value = HasFieldEdge.class, name = "HAS_FIELD"),
       @JsonSubTypes.Type(value = HasMethodEdge.class, name = "HAS_METHOD"),
       @JsonSubTypes.Type(value = CallsEdge.class, name = "CALLS"),
-      @JsonSubTypes.Type(value = MutatesFieldEdge.class, name = "MUTATES_FIELD")
+      @JsonSubTypes.Type(value = MutatesFieldEdge.class, name = "MUTATES_FIELD"),
+      @JsonSubTypes.Type(value = HasIfStatementEdge.class,
+                         name = "HAS_IF_STATEMENT")
 })
 public sealed interface ASGEdge permits ExtendsEdge,
-    ImplementsEdge, HasFieldEdge, HasMethodEdge, CallsEdge, MutatesFieldEdge {}
+    ImplementsEdge, HasFieldEdge, HasMethodEdge, CallsEdge, MutatesFieldEdge,
+    HasIfStatementEdge {}
